@@ -1,22 +1,23 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { Tabs } from "radix-ui";
 import { api } from "@/lib/api/client";
 import type { Scratch } from "@/lib/exam/types";
 import { cn } from "@/lib/utils";
 import { Drawer } from "./drawer";
+import { type ScratchState, ScratchStore } from "./scratch-store";
 import { SketchCanvas } from "./sketch-canvas";
 
-const AUTOSAVE_MS = 5000;
 const DEFAULT_WIDTH = 460;
 
-type Status = "idle" | "loading" | "saving" | "saved" | "error";
+const INITIAL: ScratchState = { text: "", sketch: null, loaded: false, status: "idle", dirty: false };
 
 /**
  * Scratchpad (4.8): a text pad and a sketch pad, kept on the server, never graded. Mounted for the whole
  * workspace session, so the drawer can close without losing what was typed. Changes autosave every five
- * seconds. A failed save is retried on the next tick.
+ * seconds. A failed save is retried on the next tick, and a failed load is retried every five seconds while
+ * the drawer stays open. Editing is enabled only once the stored content has loaded.
  */
 export function Scratchpad({
   attemptId,
@@ -29,105 +30,57 @@ export function Scratchpad({
   open: boolean;
   onOpenChange: (open: boolean) => void;
 }) {
-  const [text, setText] = useState("");
-  const [sketch, setSketch] = useState<string | null>(null);
-  const [loaded, setLoaded] = useState(false);
-  const [status, setStatus] = useState<Status>("idle");
+  const [store, setStore] = useState<ScratchStore | null>(null);
+  const [state, setState] = useState<ScratchState>(INITIAL);
   const [width, setWidth] = useState(DEFAULT_WIDTH);
   const [tab, setTab] = useState("text");
 
-  const latest = useRef<{ text: string; sketch: string | null }>({ text: "", sketch: null });
-  const version = useRef(0);
-  const savedVersion = useRef(0);
-  const loadedRef = useRef(false);
-  const inFlight = useRef(false);
-
-  // Load on open. A load never overwrites edits made before it returned.
+  // One store per attempt and device; the old one is disposed and ignores late responses.
   useEffect(() => {
-    if (!open || loaded || !deviceId) return;
-    let alive = true;
-    setStatus("loading");
-    api<Scratch>(`/attempts/${encodeURIComponent(attemptId)}/scratch`, {
-      headers: { "X-Attempt-Device": deviceId },
-    })
-      .then((stored) => {
-        if (!alive) return;
-        if (version.current === 0) {
-          latest.current = { text: stored.text, sketch: stored.sketch };
-          setText(stored.text);
-          setSketch(stored.sketch);
-        }
-        loadedRef.current = true;
-        setLoaded(true);
-        setStatus("idle");
-      })
-      .catch(() => {
-        if (alive) setStatus("error");
-      });
+    if (!deviceId) return;
+    const path = `/attempts/${encodeURIComponent(attemptId)}/scratch` as const;
+    const headers = { "X-Attempt-Device": deviceId };
+    const next = new ScratchStore({
+      load: () => api<Scratch>(path, { headers }),
+      save: (content) => api<Scratch>(path, { method: "PUT", body: content, headers }),
+    });
+    const unsubscribe = next.subscribe(() => setState(next.getState()));
+    next.start();
+    setStore(next);
+    setState(next.getState());
     return () => {
-      alive = false;
+      unsubscribe();
+      next.dispose();
+      setStore(null);
+      setState(INITIAL);
     };
-  }, [open, loaded, deviceId, attemptId]);
-
-  const flush = useCallback(async () => {
-    if (!deviceId || !loadedRef.current || inFlight.current) return;
-    if (version.current === savedVersion.current) return;
-    inFlight.current = true;
-    const snapshot = version.current;
-    setStatus("saving");
-    try {
-      await api<Scratch>(`/attempts/${encodeURIComponent(attemptId)}/scratch`, {
-        method: "PUT",
-        body: { text: latest.current.text, sketch: latest.current.sketch },
-        headers: { "X-Attempt-Device": deviceId },
-      });
-      savedVersion.current = snapshot;
-      setStatus(version.current === snapshot ? "saved" : "saving");
-    } catch {
-      setStatus("error");
-    } finally {
-      inFlight.current = false;
-    }
   }, [attemptId, deviceId]);
 
+  // Load (and keep retrying) while open; closing stops retries and saves what is pending.
   useEffect(() => {
-    const timer = window.setInterval(() => void flush(), AUTOSAVE_MS);
-    return () => window.clearInterval(timer);
-  }, [flush]);
+    if (!store) return;
+    if (open) store.open();
+    else store.close();
+  }, [store, open]);
 
-  function changeText(value: string) {
-    latest.current = { ...latest.current, text: value };
-    version.current += 1;
-    setText(value);
-  }
-
-  function changeSketch(dataUrl: string | null) {
-    latest.current = { ...latest.current, sketch: dataUrl };
-    version.current += 1;
-    setSketch(dataUrl);
-  }
-
-  function close(next: boolean) {
-    if (!next) void flush();
-    onOpenChange(next);
-  }
-
-  const dirty = version.current !== savedVersion.current;
+  const { text, sketch, loaded, status, dirty } = state;
   const statusLabel =
     status === "loading"
       ? "Loading your scratchpad…"
-      : status === "saving"
-        ? "Saving…"
-        : status === "error"
-          ? "Not saved yet. Retrying every 5 seconds."
-          : dirty
-            ? "Unsaved changes. Saves every 5 seconds."
-            : "Saved";
+      : status === "load-error"
+        ? "Could not load your scratchpad. Retrying every 5 seconds."
+        : status === "saving"
+          ? "Saving…"
+          : status === "error"
+            ? "Not saved yet. Retrying every 5 seconds."
+            : dirty
+              ? "Unsaved changes. Saves every 5 seconds."
+              : "Saved";
 
   return (
     <Drawer
       open={open}
-      onOpenChange={close}
+      onOpenChange={onOpenChange}
       title="Scratchpad"
       description="Scratchpad is not graded."
       width={width}
@@ -157,7 +110,7 @@ export function Scratchpad({
             id="ws-scratch-text"
             value={text}
             disabled={!loaded}
-            onChange={(event) => changeText(event.target.value)}
+            onChange={(event) => store?.edit({ text: event.target.value })}
             rows={18}
             className="mt-2 block min-h-72 w-full flex-1 resize-y border border-(--ws-line) bg-paper-raised p-4 font-sans text-base leading-relaxed text-ink caret-vermilion outline-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus disabled:opacity-60"
           />
@@ -165,7 +118,7 @@ export function Scratchpad({
 
         <Tabs.Content value="sketch" className={cn("mt-4 flex flex-1 flex-col")}>
           {loaded ? (
-            <SketchCanvas initial={sketch} onChange={changeSketch} />
+            <SketchCanvas initial={sketch} onChange={(dataUrl) => store?.edit({ sketch: dataUrl })} />
           ) : (
             <p className="font-sans text-sm text-ink-soft">Loading your sketch…</p>
           )}
