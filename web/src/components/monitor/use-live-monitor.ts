@@ -2,20 +2,10 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "@/lib/api/client";
-import type { ExamMonitor, MonitorSnapshotEvent } from "@/lib/exam/types";
+import type { ExamMonitor } from "@/lib/exam/types";
+import { type FeedEnv, type FeedState, INITIAL_FEED_STATE, type LiveMode, startMonitorFeed } from "./monitor-feed";
 
-/** Polling interval used when the live stream is unavailable. */
-export const POLL_MS = 5000;
-/** First reconnect delay after a dropped stream. Each further failure doubles it. */
-const RETRY_BASE_MS = 1000;
-/** Consecutive stream failures before the room gives up on the stream and polls. */
-const MAX_STREAM_FAILURES = 2;
-
-/**
- * connecting: no data yet. live: the stream delivered a snapshot. reconnecting: the stream dropped and is retrying.
- * polling: the stream is unavailable (missing, or it failed twice), so the room asks every few seconds.
- */
-export type LiveMode = "connecting" | "live" | "reconnecting" | "polling";
+export { type LiveMode, POLL_MS } from "./monitor-feed";
 
 export type LiveMonitor = {
   data: ExamMonitor | null;
@@ -26,129 +16,47 @@ export type LiveMonitor = {
   refresh: () => void;
 };
 
-function isSnapshot(value: unknown): value is MonitorSnapshotEvent {
-  if (typeof value !== "object" || value === null) return false;
-  const candidate = value as Partial<MonitorSnapshotEvent>;
-  return typeof candidate.serverNow === "string" && Array.isArray(candidate.rows);
+const browserEnv: FeedEnv = {
+  load: (path) => api<ExamMonitor>(path),
+  openStream: (url) => (typeof EventSource === "undefined" ? null : new EventSource(url, { withCredentials: true })),
+  isVisible: () => document.visibilityState === "visible",
+  onVisibilityChange: (listener) => {
+    document.addEventListener("visibilitychange", listener);
+    return () => document.removeEventListener("visibilitychange", listener);
+  },
+  now: () => Date.now(),
+};
+
+/** Feed state tagged with the exam it belongs to. */
+type ExamFeedState = FeedState & { examId: string };
+
+/** The state to show for `examId`: anything recorded for another exam is not shown. */
+export function feedStateFor(state: ExamFeedState, examId: string): FeedState {
+  return state.examId === examId ? state : INITIAL_FEED_STATE;
 }
 
 /**
- * The live room's data. Opens the exam's server-sent event stream and applies each `snapshot`. If the stream is
- * missing (404) or fails twice in a row, it switches to polling every 5 seconds. While the tab is hidden, the stream
- * is closed and reopened when the tab comes back.
+ * The live room's data, from `startMonitorFeed`: the exam's snapshot stream, with polling as a fallback. Results
+ * that arrive out of order never move the display backward, and switching to another exam starts from an empty
+ * state instead of showing the previous exam's rows.
  */
 export function useLiveMonitor(examId: string): LiveMonitor {
-  const [data, setData] = useState<ExamMonitor | null>(null);
-  const [error, setError] = useState<unknown>(null);
-  const [updatedAt, setUpdatedAt] = useState<number | null>(null);
-  const [mode, setMode] = useState<LiveMode>("connecting");
+  const [state, setState] = useState<ExamFeedState>(() => ({ ...INITIAL_FEED_STATE, examId }));
   const refreshRef = useRef<() => void>(() => {});
 
   useEffect(() => {
-    let stopped = false;
-    let source: EventSource | null = null;
-    let retryTimer: ReturnType<typeof setTimeout> | undefined;
-    let pollTimer: ReturnType<typeof setInterval> | undefined;
-    let failures = 0;
-    let polling = false;
-
-    const accept = (next: ExamMonitor) => {
-      setData(next);
-      setError(null);
-      setUpdatedAt(Date.now());
-    };
-
-    const loadOnce = () => {
-      api<ExamMonitor>(`/exams/${examId}/monitor`)
-        .then((next) => {
-          if (!stopped) accept(next);
-        })
-        .catch((cause: unknown) => {
-          if (!stopped) setError(cause);
-        });
-    };
-
-    const closeStream = () => {
-      clearTimeout(retryTimer);
-      source?.close();
-      source = null;
-    };
-
-    const stopPolling = () => {
-      clearInterval(pollTimer);
-      pollTimer = undefined;
-    };
-
-    const startPolling = () => {
-      polling = true;
-      closeStream();
-      setMode("polling");
-      if (document.visibilityState === "visible") {
-        loadOnce();
-        pollTimer = setInterval(loadOnce, POLL_MS);
-      }
-    };
-
-    const openStream = () => {
-      if (stopped || polling || source !== null) return;
-      if (typeof EventSource === "undefined") {
-        startPolling();
-        return;
-      }
-      const next = new EventSource(`/api/v1/exams/${examId}/monitor/stream`, { withCredentials: true });
-      source = next;
-      next.addEventListener("snapshot", (event) => {
-        if (stopped) return;
-        let parsed: unknown;
-        try {
-          parsed = JSON.parse((event as MessageEvent<string>).data);
-        } catch {
-          return;
-        }
-        if (!isSnapshot(parsed)) return;
-        failures = 0;
-        accept(parsed);
-        setMode("live");
-      });
-      next.onerror = () => {
-        if (stopped || source !== next) return;
-        // EventSource closes for good on a non-200 answer (for example 404). Retrying would never help.
-        const hardFailure = next.readyState === EventSource.CLOSED;
-        closeStream();
-        failures += 1;
-        if (hardFailure || failures >= MAX_STREAM_FAILURES) {
-          startPolling();
-          return;
-        }
-        setMode("reconnecting");
-        retryTimer = setTimeout(openStream, RETRY_BASE_MS * 2 ** (failures - 1));
-      };
-    };
-
-    const onVisibility = () => {
-      if (document.visibilityState === "visible") {
-        if (polling) startPolling();
-        else openStream();
-      } else {
-        closeStream();
-        stopPolling();
-      }
-    };
-
-    refreshRef.current = loadOnce;
-    loadOnce();
-    if (document.visibilityState === "visible") openStream();
-    document.addEventListener("visibilitychange", onVisibility);
-
+    const feed = startMonitorFeed(examId, browserEnv, (change) =>
+      setState((previous) => ({ ...change(feedStateFor(previous, examId)), examId })),
+    );
+    refreshRef.current = feed.refresh;
     return () => {
-      stopped = true;
-      closeStream();
-      stopPolling();
-      document.removeEventListener("visibilitychange", onVisibility);
+      refreshRef.current = () => {};
+      feed.stop();
     };
   }, [examId]);
 
   const refresh = useCallback(() => refreshRef.current(), []);
+  const { data, error, updatedAt, mode } = feedStateFor(state, examId);
   return { data, error, updatedAt, mode, refresh };
 }
 
