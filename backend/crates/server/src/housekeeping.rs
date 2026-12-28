@@ -8,13 +8,16 @@ use sqlx::PgPool;
 
 const STATEMENTS: &[&str] = &[
     "delete from jobs where id in (select id from jobs where status in ('done','dead') and finished_at < now() - interval '7 days' limit 1000)",
-    "delete from http_request_stats where minute < date_trunc('minute', now()) - interval '7 days'",
+    // The next six pick their batch oldest first with `skip locked`, so concurrent workers take
+    // disjoint rows instead of waiting on each other.
+    "delete from http_request_stats where (minute, method, route, status) in (select minute, method, route, status from http_request_stats where minute < date_trunc('minute', now()) - interval '7 days' order by minute, method, route, status limit 1000 for update skip locked)",
     // The longest rate-limit window is one hour.
-    "delete from rate_limits where window_start < now() - interval '1 day'",
-    "delete from idempotency_keys where created_at < now() - interval '2 days'",
-    "delete from email_codes where expires_at < now() - interval '1 day'",
-    "delete from reset_grants where expires_at < now() - interval '1 day'",
-    "delete from sessions where expires_at < now() - interval '7 days' or revoked_at < now() - interval '7 days'",
+    "delete from rate_limits where key in (select key from rate_limits where window_start < now() - interval '1 day' order by window_start, key limit 1000 for update skip locked)",
+    "delete from idempotency_keys where (owner_id, key) in (select owner_id, key from idempotency_keys where created_at < now() - interval '2 days' order by created_at, owner_id, key limit 1000 for update skip locked)",
+    "delete from email_codes where (email, purpose) in (select email, purpose from email_codes where expires_at < now() - interval '1 day' order by expires_at, email, purpose limit 1000 for update skip locked)",
+    "delete from reset_grants where token_hash in (select token_hash from reset_grants where expires_at < now() - interval '1 day' order by expires_at, token_hash limit 1000 for update skip locked)",
+    // A session goes once it expired or was revoked more than a week ago, whichever came first.
+    "delete from sessions where id in (select id from sessions where expires_at < now() - interval '7 days' or revoked_at < now() - interval '7 days' order by least(expires_at, revoked_at), id limit 1000 for update skip locked)",
     // Login challenges live 5 minutes and are only read while unexpired.
     "delete from mfa_challenges where token_hash in (select token_hash from mfa_challenges where expires_at < now() - interval '1 day' limit 1000)",
     // Signups live 15 minutes and are only read while unexpired.
@@ -153,6 +156,92 @@ mod tests {
                 (total, fresh),
                 (1, 1),
                 "{table}: expected only the fresh row to remain"
+            );
+        }
+    }
+
+    /// Counts (still eligible, fresh) rows per batched table.
+    async fn backlog(db: &sqlx::PgPool) -> Vec<(&'static str, i64, i64)> {
+        let checks: [(&str, &str); 6] = [
+            (
+                "http_request_stats",
+                "select count(*) filter (where minute < date_trunc('minute', now()) - interval '7 days'), count(*) filter (where minute >= date_trunc('minute', now()) - interval '7 days') from http_request_stats",
+            ),
+            (
+                "rate_limits",
+                "select count(*) filter (where window_start < now() - interval '1 day'), count(*) filter (where window_start >= now() - interval '1 day') from rate_limits",
+            ),
+            (
+                "idempotency_keys",
+                "select count(*) filter (where created_at < now() - interval '2 days'), count(*) filter (where created_at >= now() - interval '2 days') from idempotency_keys",
+            ),
+            (
+                "email_codes",
+                "select count(*) filter (where expires_at < now() - interval '1 day'), count(*) filter (where expires_at >= now() - interval '1 day') from email_codes",
+            ),
+            (
+                "reset_grants",
+                "select count(*) filter (where expires_at < now() - interval '1 day'), count(*) filter (where expires_at >= now() - interval '1 day') from reset_grants",
+            ),
+            (
+                "sessions",
+                "select count(*) filter (where expires_at < now() - interval '7 days' or revoked_at < now() - interval '7 days'), count(*) filter (where not (expires_at < now() - interval '7 days' or coalesce(revoked_at < now() - interval '7 days', false))) from sessions",
+            ),
+        ];
+        let mut out = Vec::new();
+        for (table, sql) in checks {
+            let (eligible, fresh): (i64, i64) = sqlx::query_as(sql).fetch_one(db).await.unwrap();
+            out.push((table, eligible, fresh));
+        }
+        out
+    }
+
+    /// 1,200 eligible rows per table: one tick removes 1,000 and leaves 200, the next drains the
+    /// rest, and the fresh controls survive both.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn each_tick_deletes_at_most_one_batch_per_table(db: sqlx::PgPool) {
+        let setup: &[&str] = &[
+            "insert into users (id, email) values ('00000000-0000-0000-0000-000000000001', 'owner@example.com')",
+            "insert into http_request_stats select date_trunc('minute', now()) - interval '8 days' - make_interval(mins => i), 'GET', '/old', 200, 1 from generate_series(1, 1200) i",
+            "insert into http_request_stats values (date_trunc('minute', now()) - interval '1 day', 'GET', '/fresh', 200, 1)",
+            "insert into rate_limits select 'old-' || i, now() - interval '2 days' - make_interval(secs => i), 1 from generate_series(1, 1200) i",
+            "insert into rate_limits values ('fresh', now(), 1)",
+            "insert into idempotency_keys (owner_id, key, request_hash, created_at) select '00000000-0000-0000-0000-000000000001', 'old-key-' || i, '\\x00', now() - interval '3 days' - make_interval(secs => i) from generate_series(1, 1200) i",
+            "insert into idempotency_keys (owner_id, key, request_hash) values ('00000000-0000-0000-0000-000000000001', 'fresh-key', '\\x00')",
+            "insert into email_codes (email, purpose, code_hash, expires_at) select 'old' || i || '@example.com', 'verify_email', sha256(i::text::bytea), now() - interval '2 days' - make_interval(secs => i) from generate_series(1, 1200) i",
+            "insert into email_codes (email, purpose, code_hash, expires_at) values ('fresh@example.com', 'verify_email', sha256('fresh'::bytea), now() + interval '10 minutes')",
+            "insert into reset_grants (token_hash, user_id, expires_at) select sha256(i::text::bytea), '00000000-0000-0000-0000-000000000001', now() - interval '2 days' - make_interval(secs => i) from generate_series(1, 1200) i",
+            "insert into reset_grants (token_hash, user_id, expires_at) values (sha256('fresh'::bytea), '00000000-0000-0000-0000-000000000001', now() + interval '10 minutes')",
+            // Half the eligible sessions expired long ago, the other half were revoked long ago.
+            "insert into sessions (user_id, token_hash, expires_at) select '00000000-0000-0000-0000-000000000001', sha256(('expired' || i)::bytea), now() - interval '8 days' - make_interval(secs => i) from generate_series(1, 600) i",
+            "insert into sessions (user_id, token_hash, expires_at, revoked_at) select '00000000-0000-0000-0000-000000000001', sha256(('revoked' || i)::bytea), now() + interval '30 days', now() - interval '8 days' - make_interval(secs => i) from generate_series(1, 600) i",
+            // Fresh controls: a live session, one revoked yesterday and one that expired yesterday.
+            "insert into sessions (user_id, token_hash, expires_at, revoked_at) values \
+             ('00000000-0000-0000-0000-000000000001', sha256('live'::bytea), now() + interval '1 day', null), \
+             ('00000000-0000-0000-0000-000000000001', sha256('revoked-recently'::bytea), now() + interval '1 day', now() - interval '1 day'), \
+             ('00000000-0000-0000-0000-000000000001', sha256('expired-recently'::bytea), now() - interval '1 day', null)",
+        ];
+        for &statement in setup {
+            sqlx::query(statement).execute(&db).await.unwrap();
+        }
+
+        run(&db).await;
+        for (table, eligible, fresh) in backlog(&db).await {
+            let expected_fresh = if table == "sessions" { 3 } else { 1 };
+            assert_eq!(
+                (eligible, fresh),
+                (200, expected_fresh),
+                "{table} after one tick"
+            );
+        }
+
+        run(&db).await;
+        for (table, eligible, fresh) in backlog(&db).await {
+            let expected_fresh = if table == "sessions" { 3 } else { 1 };
+            assert_eq!(
+                (eligible, fresh),
+                (0, expected_fresh),
+                "{table} after two ticks"
             );
         }
     }
