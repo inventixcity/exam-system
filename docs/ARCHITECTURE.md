@@ -101,7 +101,7 @@ invariant first. Constraints and indexes are the last line of defence.
 
 | Crate | Responsibility |
 | --- | --- |
-| `server` | Binary `api` with the subcommands `serve`, `migrate`, `seed-demo` and `healthcheck`. Mounts the auth and admin routers, the eight exam routers and health endpoints. Upload, AI and other product routers are not mounted. Middleware stack, housekeeping loops, and production startup checks (`EXAM_LEASE_KEY`, `RESULT_SIGNING_KEY`) |
+| `server` | Binary `api` with the subcommands `serve`, `migrate`, `seed-demo`, `retention-preview` (read-only) and `healthcheck`. Mounts the auth and admin routers, the eight exam routers and health endpoints. Upload, AI and other product routers are not mounted. Middleware stack, housekeeping loops, and production startup checks (`EXAM_LEASE_KEY`, `RESULT_SIGNING_KEY`) |
 | `kernel` | Config, the error envelope, sessions (a random 256-bit token stored as its SHA-256), the CSRF origin check, Postgres rate limits, audit writer, crypto helpers, email senders |
 | `auth`, `admin` | Sign-in, Argon2id, MFA, session lifecycle. Admin user management, with role values `user / examiner / admin` and invites for provisioned accounts |
 | `examcore` | Shared building blocks: role extractors, `load_exam_for_examiner` and `load_exam_for_candidate` (404 on a miss), `phase`, **`score_objective`** (the one marking function), deterministic `shuffle` (SplitMix64 plus Fisher–Yates), time **leases** (HMAC-SHA-256), **`chain_next`** (the journal hash), `canonical_json`, and the Ed25519 `signer` |
