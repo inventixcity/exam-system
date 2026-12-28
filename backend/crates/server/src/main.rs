@@ -11,6 +11,7 @@ use tokio::sync::Semaphore;
 use tracing_subscriber::EnvFilter;
 
 mod housekeeping;
+mod retention;
 
 #[tokio::main]
 async fn main() {
@@ -50,8 +51,14 @@ async fn run() -> anyhow::Result<()> {
             .error_for_status()?;
         return Ok(());
     }
+    let preview_args: Vec<String> = std::env::args().skip(2).collect();
+    if command == "retention-preview" {
+        // Reject a bad period before touching the database.
+        retention::parse_args(&preview_args)?;
+    }
     if command != "serve"
         && command != "migrate"
+        && command != "retention-preview"
         && command != "seed-demo"
         && command != "demo-reset"
     {
@@ -84,6 +91,13 @@ async fn run() -> anyhow::Result<()> {
             Err(error) => return Err(error.into()),
         }
     };
+    // Read-only: runs before automatic migrations so a preview never changes the schema either.
+    if command == "retention-preview" {
+        let report = retention::run_preview(&db, &preview_args).await;
+        db.close().await;
+        println!("{}", report?);
+        return Ok(());
+    }
     // RUN_MIGRATIONS enables automatic migrations on startup; `api migrate` always runs them.
     let migrate = match std::env::var("RUN_MIGRATIONS") {
         Ok(value) => value == "true",
