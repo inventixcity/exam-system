@@ -85,6 +85,11 @@ published.
 request statistics are purged as well. Accounts can be suspended, deleted and restored by an admin (soft delete).
 Exam data is kept for result verification and audit, and is removed only through an admin decision. A formal
 retention schedule for a production deployment is an open item for the institution that runs it.
+Before deciding on a schedule, an operator can preview its effect without changing anything:
+`api retention-preview scratch <days>` prints aggregate counts of saved scratch work that a period of `<days>`
+whole days would cover. A scratch document qualifies only when its attempt is closed (submitted or expired) and the
+later of the closure time and the last scratch edit is more than `<days>` days ago. The command runs in a read-only
+transaction and deletes nothing.
 
 **Transfer.** The API database is hosted on Supabase, the API on Render, the web app on Vercel and email on Resend.
 Each is a processor the operator must list in its own privacy notice.
