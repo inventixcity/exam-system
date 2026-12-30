@@ -17,7 +17,7 @@ use kernel::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::{PgPool, Postgres, Transaction};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
 #[derive(Clone, Deserialize)]
@@ -132,6 +132,23 @@ fn valid_email(input: &str) -> Option<String> {
         return None;
     }
     Some(email)
+}
+#[cfg(test)]
+thread_local! {
+    static ROLE_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Roles of the live accounts among `emails`, keyed by normalized address, in one query.
+async fn account_roles(db: &PgPool, emails: &[String]) -> AppResult<HashMap<String, String>> {
+    #[cfg(test)]
+    ROLE_LOOKUPS.with(|n| n.set(n.get() + 1));
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "select lower(email::text),role from users where email=any($1::citext[]) and deleted_at is null",
+    )
+    .bind(emails)
+    .fetch_all(db)
+    .await?;
+    Ok(rows.into_iter().collect())
 }
 fn field(row: usize, path: &str, message: &str) -> ImportRowError {
     ImportRowError {
@@ -297,9 +314,13 @@ async fn import(
     }
     let mut errors = Vec::new();
     let mut seen = HashSet::new();
+    let mut accepted = Vec::new();
     for (i, r) in input.candidates.iter().enumerate() {
         let row = i + 1;
         let email = valid_email(&r.email);
+        if let Some(email) = &email {
+            accepted.push((row, email.clone()));
+        }
         if email.as_ref().is_none_or(|e| !seen.insert(e.clone())) {
             errors.push(field(row, "email", "Enter a valid, unique email."));
         }
@@ -309,19 +330,19 @@ async fn import(
         if r.extra_minutes.is_some_and(|n| !(0..=600).contains(&n)) {
             errors.push(field(row, "extraMinutes", "Choose a value from 0 to 600."));
         }
-        // Dry runs intentionally validate syntax only. Account role is never disclosed there.
-        if !input.dry_run
-            && let Some(email) = email
-        {
-            let role: Option<String> =
-                sqlx::query_scalar("select role from users where email=$1 and deleted_at is null")
-                    .bind(email)
-                    .fetch_optional(&state.db)
-                    .await?;
-            if role.is_some_and(|r| r != "user") {
-                errors.push(field(row, "email", "This email cannot be enrolled."));
+    }
+    // Dry runs intentionally validate syntax only. Account role is never disclosed there.
+    if !input.dry_run && !seen.is_empty() {
+        // `seen` holds exactly the distinct valid addresses, already normalized.
+        let emails: Vec<String> = seen.into_iter().collect();
+        let roles = account_roles(&state.db, &emails).await?;
+        for (row, email) in &accepted {
+            if roles.get(email).is_some_and(|r| r != "user") {
+                errors.push(field(*row, "email", "This email cannot be enrolled."));
             }
         }
+        // Keep each row's role error after its other messages, as if checked in the loop.
+        errors.sort_by_key(|e| e.row);
     }
     if input.dry_run || !errors.is_empty() {
         return Ok(examcore::ok(
@@ -1067,6 +1088,131 @@ mod tests {
                 .await
                 .expect("valid row count");
         assert_eq!(valid_count, 0);
+    }
+
+    fn candidate(email: &str, name: &str) -> CandidateImportRow {
+        CandidateImportRow {
+            email: email.into(),
+            display_name: name.into(),
+            extra_minutes: None,
+        }
+    }
+
+    async fn run_import(
+        db: &PgPool,
+        exam: Uuid,
+        owner: Uuid,
+        candidates: Vec<CandidateImportRow>,
+        dry_run: bool,
+    ) -> (Value, usize) {
+        ROLE_LOOKUPS.with(|n| n.set(0));
+        let response = import(
+            State(state(db.clone())),
+            meta(),
+            Path(exam),
+            viewer(owner, "batch-owner@example.org"),
+            JsonBody(ImportInput {
+                candidates,
+                invite: false,
+                dry_run,
+            }),
+        )
+        .await
+        .expect("import response");
+        (response.0["data"].clone(), ROLE_LOOKUPS.with(|n| n.get()))
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn import_checks_account_roles_with_a_single_query(db: PgPool) {
+        let owner: Uuid = sqlx::query_scalar("insert into users(email,display_name,role) values('batch-owner@example.org','Owner','examiner') returning id")
+            .fetch_one(&db).await.expect("owner");
+        // Stored in mixed case on purpose: the column is citext and must still match.
+        sqlx::query("insert into users(email,display_name,role) values('Staff@Example.org','Staff','examiner'),('known@example.org','Known','user')")
+            .execute(&db).await.expect("accounts");
+        let exam: Uuid = sqlx::query_scalar("insert into exams(owner_id,title,starts_at,ends_at,duration_minutes,total_marks) values($1,'Batch exam',now(),now()+interval '1 hour',60,10) returning id")
+            .bind(owner).fetch_one(&db).await.expect("exam");
+
+        let rows = vec![
+            candidate("Known@Example.org", "Known"),
+            candidate("known@example.org", "Duplicate"),
+            candidate("not an email", ""),
+            candidate("staff@example.org", "Staff"),
+            candidate("STAFF@example.org", "Staff again"),
+            candidate("new@example.org", "New"),
+        ];
+        let (data, lookups) = run_import(&db, exam, owner, rows.clone(), false).await;
+        assert_eq!(lookups, 1, "real validation uses one role lookup");
+        let errors: Vec<(u64, &str, &str)> = data["errors"]
+            .as_array()
+            .expect("errors")
+            .iter()
+            .map(|e| {
+                (
+                    e["row"].as_u64().expect("row"),
+                    e["path"].as_str().expect("path"),
+                    e["message"].as_str().expect("message"),
+                )
+            })
+            .collect();
+        assert_eq!(
+            errors,
+            vec![
+                (2, "email", "Enter a valid, unique email."),
+                (3, "email", "Enter a valid, unique email."),
+                (3, "displayName", "Use 1 to 120 characters."),
+                (4, "email", "This email cannot be enrolled."),
+                (5, "email", "Enter a valid, unique email."),
+                (5, "email", "This email cannot be enrolled."),
+            ]
+        );
+        assert_eq!(data["created"], 0);
+
+        // A dry run never looks up roles, so staff and unknown addresses read the same.
+        let (staff_dry, lookups) = run_import(&db, exam, owner, rows, true).await;
+        assert_eq!(lookups, 0);
+        let unknown_rows = vec![
+            candidate("Other@Example.org", "Known"),
+            candidate("other@example.org", "Duplicate"),
+            candidate("not an email", ""),
+            candidate("nobody@example.org", "Staff"),
+            candidate("NOBODY@example.org", "Staff again"),
+            candidate("new@example.org", "New"),
+        ];
+        let (unknown_dry, lookups) = run_import(&db, exam, owner, unknown_rows, true).await;
+        assert_eq!(lookups, 0);
+        assert_eq!(staff_dry, unknown_dry);
+        assert_eq!(staff_dry["errors"].as_array().expect("errors").len(), 4);
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn full_size_import_validates_with_one_lookup(db: PgPool) {
+        let owner: Uuid = sqlx::query_scalar("insert into users(email,display_name,role) values('batch-owner@example.org','Owner','examiner') returning id")
+            .fetch_one(&db).await.expect("owner");
+        let exam: Uuid = sqlx::query_scalar("insert into exams(owner_id,title,starts_at,ends_at,duration_minutes,total_marks) values($1,'Full exam',now(),now()+interval '1 hour',60,10) returning id")
+            .bind(owner).fetch_one(&db).await.expect("exam");
+        let mut rows: Vec<CandidateImportRow> = (1..=1000)
+            .map(|i| candidate(&format!("Bulk{i}@example.org"), &format!("Bulk {i}")))
+            .collect();
+
+        rows[999] = candidate("batch-owner@example.org", "Owner");
+        let (data, lookups) = run_import(&db, exam, owner, rows.clone(), false).await;
+        assert_eq!(lookups, 1);
+        assert_eq!(
+            data["errors"],
+            json!([{"row":1000,"path":"email","message":"This email cannot be enrolled."}])
+        );
+
+        rows[999] = candidate("bulk1000@example.org", "Bulk 1000");
+        let (data, lookups) = run_import(&db, exam, owner, rows, false).await;
+        assert_eq!(lookups, 1);
+        assert_eq!(data["errors"], json!([]));
+        assert_eq!(data["created"], 1000);
+        let enrolled: i64 = sqlx::query_scalar("select count(*) from enrollments where exam_id=$1")
+            .bind(exam)
+            .fetch_one(&db)
+            .await
+            .expect("enrollment count");
+        assert_eq!(enrolled, 1000);
     }
 
     #[sqlx::test(migrations = "../../migrations")]
