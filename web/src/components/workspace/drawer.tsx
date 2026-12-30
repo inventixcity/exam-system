@@ -1,9 +1,20 @@
 "use client";
 
 import { X } from "lucide-react";
-import { createContext, useContext, useRef, type KeyboardEvent, type PointerEvent, type ReactNode, type RefObject } from "react";
+import {
+  createContext,
+  useContext,
+  useEffect,
+  useRef,
+  useState,
+  type KeyboardEvent,
+  type PointerEvent,
+  type ReactNode,
+  type RefObject,
+} from "react";
 import { Dialog } from "radix-ui";
 import { cn } from "@/lib/utils";
+import { ResizeGestures, keyboardWidth } from "./resize-gesture";
 
 /**
  * Dialogs render into the workspace root, so the workspace theme and contrast settings reach them.
@@ -154,31 +165,34 @@ function ResizeHandle({
   onWidthChange: (width: number) => void;
   contentRef: RefObject<HTMLDivElement | null>;
 }) {
-  const clamp = (value: number) => Math.round(Math.min(maxWidth, Math.max(minWidth, value)));
+  const bounds = { minWidth, maxWidth };
+  const onWidthRef = useRef(onWidthChange);
+  onWidthRef.current = onWidthChange;
+  // One controller per mounted handle; unmounting mid-drag releases its listeners.
+  const [gestures] = useState(
+    () => new ResizeGestures(typeof window === "undefined" ? new EventTarget() : window, (w) => onWidthRef.current(w)),
+  );
+  useEffect(() => () => gestures.dispose(), [gestures]);
 
   function onPointerDown(event: PointerEvent<HTMLDivElement>) {
+    if (gestures.active) return;
     event.preventDefault();
-    event.currentTarget.setPointerCapture(event.pointerId);
-    const startX = event.clientX;
-    const startWidth = contentRef.current?.getBoundingClientRect().width ?? width;
-    const move = (e: globalThis.PointerEvent) => onWidthChange(clamp(startWidth + (startX - e.clientX)));
-    const up = () => {
-      window.removeEventListener("pointermove", move);
-      window.removeEventListener("pointerup", up);
-    };
-    window.addEventListener("pointermove", move);
-    window.addEventListener("pointerup", up);
+    const handle = event.currentTarget;
+    gestures.begin({
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      startWidth: contentRef.current?.getBoundingClientRect().width ?? width,
+      bounds,
+      handle,
+    });
+    handle.setPointerCapture(event.pointerId);
   }
 
   function onKeyDown(event: KeyboardEvent<HTMLDivElement>) {
-    const step = event.shiftKey ? 64 : 16;
-    if (event.key === "ArrowLeft") {
-      event.preventDefault();
-      onWidthChange(clamp(width + step));
-    } else if (event.key === "ArrowRight") {
-      event.preventDefault();
-      onWidthChange(clamp(width - step));
-    }
+    const next = keyboardWidth(event.key, event.shiftKey, width, bounds);
+    if (next === null) return;
+    event.preventDefault();
+    onWidthChange(next);
   }
 
   return (
